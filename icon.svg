@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Linux X11 Computer Use">
+  <rect x="4" y="8" width="56" height="40" rx="6" fill="#182230" stroke="#4F9CF9" stroke-width="3"/>
+  <rect x="10" y="14" width="44" height="28" rx="3" fill="#0F1724"/>
+  <path d="M18 24 L25 29 L18 34" fill="none" stroke="#38BDF8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="28" y1="34" x2="38" y2="34" stroke="#94A3B8" stroke-width="3" stroke-linecap="round"/>
+  <path d="M40 20 L51 33 L45 34 L48 41 L44 43 L41 36 L37 39 Z" fill="#F8FAFC" stroke="#0F1724" stroke-width="1.5" stroke-linejoin="round"/>
+  <line x1="24" y1="54" x2="40" y2="54" stroke="#4F9CF9" stroke-width="3" stroke-linecap="round"/>
+  <line x1="32" y1="48" x2="32" y2="54" stroke="#4F9CF9" stroke-width="3" stroke-linecap="round"/>
+</svg>

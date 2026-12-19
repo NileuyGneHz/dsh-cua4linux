@@ -1,0 +1,23 @@
+# Linux X11 Computer Use bundle:
+# Registers the exclusive provider slot, mounts the Linux X11 provider backed by
+# src/helper.mjs (pure X11 GetImage + XTEST + xclip + pixel verify), and enables
+# the shared @deepseek-ai/dsh-cua UI marker.
+
+- insert:
+    # Exclusive provider slot shipped by the base DSH installation.
+    - id: cua-provider-registry
+      name: '@deepseek-ai/dsh-computer-use'
+    # Linux X11 provider; skipped on non-Linux hosts.
+    - id: cua-linux
+      name: 'dsh-cua-linux'
+      disabled: !!js process.platform !== 'linux'
+      config:
+        # Mount on the host scope so both `standard` (dsh-tui default) and `ptc`
+        # agent presets receive the `cua` tool.
+        agentPreset: false
+        # Ask once per session before mouseMove({ useSystemPointer: true }) moves
+        # the physical pointer. Does not prompt on ordinary click/drag/scroll.
+        requireSystemPointerApproval: true
+    # Shared CUA UI marker from the base DSH installation.
+    - id: ui-cua
+      name: '@deepseek-ai/dsh-cua'

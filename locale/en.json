@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Linux X11 computer use",
+    "description": "Adds X11 desktop window observation, screenshots, XTEST input, Unicode clipboard typing, and post-action visual verification for DeepSeek Harness.",
+    "detail": "docs/DETAIL.md"
+  }
+}

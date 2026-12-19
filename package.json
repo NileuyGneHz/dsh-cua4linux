@@ -1,0 +1,54 @@
+{
+  "name": "dsh-cua-linux",
+  "description": "Linux X11 Computer Use provider for DeepSeek Harness (XTEST + GetImage)",
+  "version": "0.1.0",
+  "icon": "./icon.svg",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": {
+      "default": "./src/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "icon.svg",
+    "LICENSE",
+    "src",
+    "locale",
+    "docs",
+    "cordis.patch.yml"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "check": "node --check src/index.js && node --check src/helper.mjs && node --check src/lib/*.js",
+    "smoke:x11": "node scripts/smoke-x11.mjs",
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "linux"
+      ]
+    }
+  },
+  "dependencies": {
+    "x11": "^4.4.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-cua": ">=0.2.2-rc.1 <0.3.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-cua": {
+      "optional": true
+    }
+  }
+}

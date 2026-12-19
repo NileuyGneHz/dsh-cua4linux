@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Linux X11 桌面控制",
+    "description": "为 DeepSeek Harness 提供 Linux X11 窗口枚举、截图、XTEST 键鼠注入、中文剪贴板输入与动作后像素校验能力，完整复用官方授权与审计层。",
+    "detail": "docs/DETAIL.md"
+  }
+}
