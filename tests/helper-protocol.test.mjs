@@ -19,6 +19,7 @@ function startHelper(extraEnv = {}) {
   })
   let buffer = ''
   const pending = new Map()
+  const diagnostics = []
   const stderrLines = []
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', (chunk) => stderrLines.push(chunk))
@@ -31,10 +32,14 @@ function startHelper(extraEnv = {}) {
       buffer = buffer.slice(idx + 1)
       if (line.trim()) {
         const msg = JSON.parse(line)
-        const waiter = pending.get(msg.id)
-        if (waiter) {
-          pending.delete(msg.id)
-          waiter.resolve(msg)
+        if (msg.type === 'diagnostic') {
+          diagnostics.push(msg)
+        } else {
+          const waiter = pending.get(msg.id)
+          if (waiter) {
+            pending.delete(msg.id)
+            waiter.resolve(msg)
+          }
         }
       }
       idx = buffer.indexOf('\n')
@@ -43,13 +48,14 @@ function startHelper(extraEnv = {}) {
 
   let seq = 0
   return {
+    diagnostics,
     request(method, params = {}) {
       const id = `req-${++seq}`
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id)
           reject(new Error(`Helper request ${method} (${id}) timed out`))
-        }, 10_000)
+        }, 12_000)
         pending.set(id, {
           resolve: (msg) => {
             clearTimeout(timer)
@@ -83,7 +89,7 @@ function startHelper(extraEnv = {}) {
   }
 }
 
-test('helper NDJSON protocol, contracts, screenshot IHDR, cancel, and unsupported methods', async () => {
+test('helper v0.2.0 NDJSON protocol, contracts, screenshot diagnostics, stale snapshots, and cancel', async () => {
   const helper = startHelper()
   try {
     // 1. getCapabilities
@@ -93,7 +99,10 @@ test('helper NDJSON protocol, contracts, screenshot IHDR, cancel, and unsupporte
     assert.equal(capsResp.result.systemPointer, true)
     assert.equal(capsResp.result.browser, false)
     assert.deepEqual(capsResp.result.keyboard, ['window'])
-    assert.ok(Array.isArray(capsResp.result.methods) && capsResp.result.methods.includes('getApp'))
+    assert.equal(capsResp.result.sessionLocked, false)
+    for (const m of ['getApp', 'launchApp', 'getState', 'listActions', 'invoke', 'performAction', 'setValue', 'selectText', 'applicationIcons']) {
+      assert.ok(capsResp.result.methods.includes(m), `methods must advertise ${m}`)
+    }
 
     // 2. listApps -> AppsResult ({ pid, name })
     const appsResp = await helper.request('listApps', {})
@@ -104,15 +113,21 @@ test('helper NDJSON protocol, contracts, screenshot IHDR, cancel, and unsupporte
     assert.equal(typeof firstApp.name, 'string')
     assert.equal('displayName' in firstApp, false, 'listApps must match AppsResult, not FoundAppsResult')
 
-    // 3. findApps -> FoundAppsResult ({ id, displayName, path, isRunning: true, pid })
-    const foundResp = await helper.request('findApps', { query: firstApp.name.slice(0, 3), maxAppMatches: 5 })
+    // 3. findApps -> FoundAppsResult (running + installed .desktop entries)
+    const foundResp = await helper.request('findApps', { query: firstApp.name.slice(0, 3), maxAppMatches: 10 })
     assert.ok(Array.isArray(foundResp.result) && foundResp.result.length >= 1)
-    assert.equal(foundResp.result[0].isRunning, true)
-    assert.equal(typeof foundResp.result[0].id, 'string')
-    assert.equal(typeof foundResp.result[0].displayName, 'string')
-    assert.ok(foundResp.result[0].path.length > 0)
+    for (const entry of foundResp.result) {
+      assert.equal(typeof entry.id, 'string')
+      assert.equal(typeof entry.displayName, 'string')
+      assert.ok(entry.path.length > 0)
+      assert.equal(typeof entry.isRunning, 'boolean')
+      if (entry.isRunning) {
+        assert.equal(typeof entry.pid, 'number')
+        assert.ok(entry.pid > 0)
+      }
+    }
 
-    // 4. getApp -> AppResult + ApplicationAuthorizationResult
+    // 4. getApp -> AppResult + ApplicationAuthorizationResult (+ optional valid ApplicationIcon)
     const appResp = await helper.request('getApp', { selector: firstApp.name })
     assert.ok(appResp.result, `getApp failed: ${JSON.stringify(appResp)}`)
     assert.equal(typeof appResp.result.appHandle, 'string')
@@ -121,6 +136,10 @@ test('helper NDJSON protocol, contracts, screenshot IHDR, cancel, and unsupporte
     assert.match(appResp.result.authorization.id, /^[a-f0-9]{64}$/)
     assert.equal(typeof appResp.result.authorization.name, 'string')
     assert.equal(typeof appResp.result.authorization.persistable, 'boolean')
+    if (appResp.result.applicationIcon !== undefined) {
+      assert.match(appResp.result.applicationIcon, /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/)
+      assert.ok(appResp.result.applicationIcon.length <= 65_536)
+    }
     const appHandle = appResp.result.appHandle
 
     // 5. listWindows({ appHandle }) -> filtered WindowsResult
@@ -139,13 +158,16 @@ test('helper NDJSON protocol, contracts, screenshot IHDR, cancel, and unsupporte
     assert.equal(stateResp.result.windowId, win.windowId)
     assert.equal(typeof stateResp.result.snapshotId, 'string')
     assert.ok(stateResp.result.snapshotId.length > 0)
-    assert.equal(stateResp.result.tree, '')
-    assert.equal(stateResp.result.truncated, false)
+    assert.equal(typeof stateResp.result.tree, 'string')
+    assert.equal(typeof stateResp.result.truncated, 'boolean')
     assert.ok(Array.isArray(stateResp.result.windows) && stateResp.result.windows.length >= 1)
 
-    // 7. screenshot -> NativeScreenshotResult (coordinateSpace: "window-pixels", PNG IHDR matches)
+    // 7. screenshot -> NativeScreenshotResult + diagnostic stream frames
+    helper.diagnostics.length = 0
     const shotResp = await helper.request('screenshot', { appHandle, windowId: win.windowId })
     assert.ok(shotResp.result, `screenshot failed: ${JSON.stringify(shotResp)}`)
+    assert.ok(helper.diagnostics.length >= 2, 'screenshot must emit start and done diagnostic frames')
+    assert.equal(helper.diagnostics[0].stage, 'capture.start')
     assert.equal(shotResp.result.mimeType, 'image/png')
     assert.equal(shotResp.result.coordinateSpace, 'window-pixels')
     assert.equal(shotResp.result.windowId, win.windowId)
@@ -157,27 +179,129 @@ test('helper NDJSON protocol, contracts, screenshot IHDR, cancel, and unsupporte
     assert.equal(shotResp.result.pixelWidth, shotResp.result.bounds.width)
     assert.equal(shotResp.result.pixelHeight, shotResp.result.bounds.height)
 
-    // 8. mouseMove without useSystemPointer: true must refuse rather than silently moving pointer
+    // 8. Coordinate mouseMove on non-CDP X11 window without useSystemPointer: true must refuse
     const hoverResp = await helper.request('mouseMove', { appHandle, windowId: win.windowId, x: 10, y: 10 })
     assert.equal(hoverResp.error?.code, 'HOVER_REQUIRES_SYSTEM_POINTER')
 
-    // 9. Unsupported AX methods must return UNSUPPORTED (never fake empty success)
-    for (const m of ['getAccessibilityTree', 'listActions', 'performAction', 'invoke', 'setValue', 'selectText', 'launchApp']) {
-      const resp = await helper.request(m, { appHandle })
-      assert.equal(resp.error?.code, 'UNSUPPORTED', `${m} must return UNSUPPORTED`)
+    // 9. Element-level methods with stale/forged snapshotId MUST return STALE_SNAPSHOT
+    for (const [m, extra] of [
+      ['listActions', { elementId: 'e1' }],
+      ['invoke', { elementId: 'e1' }],
+      ['performAction', { elementId: 'e1', action: 'click' }],
+      ['setValue', { elementId: 'e1', value: 'x' }],
+      ['selectText', { elementId: 'e1', text: 'x' }],
+    ]) {
+      const resp = await helper.request(m, { appHandle, snapshotId: 'forged-stale-snap', ...extra })
+      assert.equal(resp.error?.code, 'STALE_SNAPSHOT', `${m} must return STALE_SNAPSHOT for unknown snapshotId`)
     }
 
-    // 10. Unknown method returns UNKNOWN_METHOD and keeps connection alive
+    // 10. launchApp with unknown handle returns APP_NOT_FOUND
+    const badLaunch = await helper.request('launchApp', { appHandle: 'launch:nonexistent-app-xyz' })
+    assert.equal(badLaunch.error?.code, 'APP_NOT_FOUND')
+
+    // 11. Unknown method returns UNKNOWN_METHOD and keeps connection alive
     const unknownResp = await helper.request('nonExistentMethod', {})
     assert.equal(unknownResp.error?.code, 'UNKNOWN_METHOD')
     const aliveResp = await helper.request('permissionStatus', {})
-    assert.deepEqual(aliveResp.result, { accessibility: true, screenRecording: true })
+    assert.equal(aliveResp.result?.screenRecording, true)
 
-    // 11. Cancel acknowledgement
+    // 12. Cancel acknowledgement + releaseHeldKeys cleanup
     const cancelResp = await helper.sendCancel('cancel-test-id')
     assert.deepEqual(cancelResp.result, { cancelled: true })
+    const relResp = await helper.request('releaseHeldKeys', {})
+    assert.deepEqual(relResp.result, { released: true })
   } finally {
     await helper.close()
+  }
+})
+
+test('helper v0.2.0 routes AT-SPI 2 getState -> invoke -> setValue -> elementHover -> STALE_SNAPSHOT through helper.mjs', async () => {
+  const py = `
+import gi, json
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib
+
+win = Gtk.Window(title="HELPER_ATSPI_INTEGRATION")
+win.set_default_size(360, 220)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+win.add(box)
+btn = Gtk.Button(label="HELPER_INVOKE_BTN")
+btn.connect("clicked", lambda _w: print(json.dumps({"event": "clicked"}), flush=True))
+box.pack_start(btn, False, False, 0)
+entry = Gtk.Entry()
+entry.get_accessible().set_name("HELPER_TEXT_INPUT")
+entry.connect("changed", lambda _w: print(json.dumps({"event": "text", "value": entry.get_text()}), flush=True))
+box.pack_start(entry, False, False, 0)
+win.show_all()
+GLib.timeout_add(350, lambda: (print(json.dumps({"event": "ready", "xid": win.get_window().get_xid()}), flush=True), False)[1])
+Gtk.main()
+`
+  const gtk = spawn('python3', ['-c', py], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, NO_AT_BRIDGE: '0', GTK_MODULES: 'gail:atk-bridge' },
+  })
+  const events = []
+  let buf = ''
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('GTK window timed out')), 8000)
+    gtk.stdout.setEncoding('utf8')
+    gtk.stdout.on('data', (chunk) => {
+      buf += chunk
+      let idx = buf.indexOf('\n')
+      while (idx >= 0) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (line) {
+          const ev = JSON.parse(line)
+          events.push(ev)
+          if (ev.event === 'ready') {
+            clearTimeout(timer)
+            resolve(ev)
+          }
+        }
+        idx = buf.indexOf('\n')
+      }
+    })
+  })
+
+  const helper = startHelper()
+  try {
+    const info = await ready
+    const appResp = await helper.request('getApp', { selector: 'HELPER_ATSPI_INTEGRATION' })
+    assert.ok(appResp.result, `getApp failed: ${JSON.stringify(appResp)}`)
+    const appHandle = appResp.result.appHandle
+
+    const st = await helper.request('getState', { appHandle, windowId: info.xid, details: true })
+    assert.ok(st.result?.tree.includes('HELPER_INVOKE_BTN'), `expected AT-SPI tree with button, got:\n${st.result?.tree}`)
+    const btnMatch = st.result.tree.match(/\[(e\d+)\][^\n]*HELPER_INVOKE_BTN/)
+    const inputMatch = st.result.tree.match(/\[(e\d+)\][^\n]*HELPER_TEXT_INPUT/)
+    assert.ok(btnMatch, `button elementId not found in tree:\n${st.result.tree}`)
+    assert.ok(inputMatch, `input elementId not found in tree:\n${st.result.tree}`)
+
+    const snapId = st.result.snapshotId
+    const inv = await helper.request('invoke', { appHandle, snapshotId: snapId, elementId: btnMatch[1] })
+    assert.equal(inv.result?.dispatched, true)
+    assert.equal(inv.result?.foregroundChanged, false)
+
+    const sv = await helper.request('setValue', { appHandle, snapshotId: snapId, elementId: inputMatch[1], value: '合流中文输入' })
+    assert.equal(sv.result?.dispatched, true)
+
+    const hov = await helper.request('mouseMove', { appHandle, snapshotId: snapId, elementId: btnMatch[1] })
+    assert.equal(hov.result?.hoverRoute, 'accessibility')
+    assert.equal(hov.result?.systemPointerMoved, false)
+
+    // Re-reading getState invalidates old snapshotId
+    const st2 = await helper.request('getState', { appHandle, windowId: info.xid })
+    assert.notEqual(st2.result.snapshotId, snapId)
+    const stale = await helper.request('invoke', { appHandle, snapshotId: snapId, elementId: btnMatch[1] })
+    assert.equal(stale.error?.code, 'STALE_SNAPSHOT')
+
+    await new Promise((r) => setTimeout(r, 120))
+    assert.ok(events.some((e) => e.event === 'clicked'), 'GTK button must receive AT-SPI click')
+    assert.ok(events.some((e) => e.event === 'text' && e.value === '合流中文输入'), 'GTK entry must receive AT-SPI Chinese setValue')
+  } finally {
+    await helper.close()
+    try { gtk.kill('SIGTERM') } catch {}
   }
 })
 

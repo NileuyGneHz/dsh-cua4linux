@@ -28,6 +28,18 @@ registerHooks({
         url: pathToFileURL(`${DSH_NODE_MODULES}/@deepseek-ai/dsh-cua/lib/index.js`).href,
       }
     }
+    if (specifier === '@deepseek-ai/dsh-cua/guidance') {
+      return {
+        shortCircuit: true,
+        url: pathToFileURL(`${DSH_NODE_MODULES}/@deepseek-ai/dsh-cua/lib/guidance.js`).href,
+      }
+    }
+    if (specifier === '@deepseek-ai/schemastery') {
+      return {
+        shortCircuit: true,
+        url: pathToFileURL(`${DSH_NODE_MODULES}/@deepseek-ai/schemastery/lib/index.mjs`).href,
+      }
+    }
     return nextResolve(specifier, context)
   },
 })

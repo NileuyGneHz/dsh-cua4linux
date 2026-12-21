@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 /**
- * Linux CUA native helper — the `helperPath` executable spawned by
+ * Linux CUA native helper (v0.2.0) — the `helperPath` executable spawned by
  * `@deepseek-ai/dsh-cua` via `src/index.js`.
  *
  * Wire protocol (owned by @deepseek-ai/dsh-cua):
- *   stdin  : one JSON object per line  { id, method, params }
- *   stdout : one JSON object per line  { id, result } | { id, error: { code, message } }
- *   cancel : { type: "cancel", id }    — acknowledged immediately with { id, result: { cancelled: true } }
+ *   stdin      : one JSON object per line  { id, method, params }
+ *   stdout     : one JSON object per line  { id, result } | { id, error: { code, message } }
+ *   diagnostic : { type: "diagnostic", requestId, stage, elapsedMs, errorCode? }
+ *   cancel     : { type: "cancel", id }    — acknowledged immediately with { id, result: { cancelled: true } }
  *
- * Desktop observation and input go directly over X11 (GetImage + XTEST) via
- * `src/lib/x11.js`, with `xclip` clipboard handshaking for non-ASCII / Unicode
- * input and `src/lib/verify.js` RGBA diffing after input actions.
+ * Three-tier non-intrusive routing:
+ *   1. Browser CDP channel (`src/lib/cdp-bridge.js`): zero physical pointer movement, background-safe.
+ *   2. AT-SPI 2 accessibility engine (`src/lib/atspi-client.js`): zero physical pointer semantic actions.
+ *   3. X11 XTEST + GetImage + xclip (`src/lib/x11.js`, `src/lib/clipboard.js`, `src/lib/verify.js`): fallback.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -19,6 +21,11 @@ import { basename } from 'node:path'
 import * as x11 from './lib/x11.js'
 import { pasteViaClipboard } from './lib/clipboard.js'
 import { diffRGBA } from './lib/verify.js'
+import { AtspiClient } from './lib/atspi-client.js'
+import { CdpBridge } from './lib/cdp-bridge.js'
+import * as desktopApps from './lib/desktop-apps.js'
+import { getIconForDesktopEntry, getIconsByPaths, getWindowIcon } from './lib/app-icons.js'
+import { assertSessionUnlocked, isSessionLocked } from './lib/session-guard.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -26,17 +33,23 @@ const VISUAL_VERIFY_DELAY_MS = 120
 const VISUAL_DIFF_THRESHOLD = 8
 const VISUAL_CHANGE_MIN_RATIO = 0.0005
 
-/** Methods advertised in getCapabilities and implemented by this helper. */
+/** Full official method surface supported on Linux X11 (v0.2.0). */
 export const SUPPORTED_METHODS = [
   'getCapabilities',
   'listApps',
   'findApps',
   'getApp',
+  'launchApp',
   'listWindows',
   'getState',
   'activate',
   'show',
   'screenshot',
+  'listActions',
+  'performAction',
+  'invoke',
+  'setValue',
+  'selectText',
   'click',
   'mouseMove',
   'drag',
@@ -46,6 +59,7 @@ export const SUPPORTED_METHODS = [
   'typeText',
   'paste',
   'permissionStatus',
+  'applicationIcons',
 ]
 
 /** Stable machine-readable refusals understood by the Host. */
@@ -57,10 +71,21 @@ class HelperError extends Error {
   }
 }
 
+const atspiClient = new AtspiClient({
+  timeoutMs: Number(process.env.DSH_CUA_AX_TIMEOUT_MS) || 3000,
+})
+const cdpBridge = new CdpBridge()
+
 /** Selected app handles issued in this helper session: appHandle -> { pid, appName, windowId }. */
 const handleTable = new Map()
 
-/** Last captured screenshot geometry per windowId so clipped offscreen offsets stay aligned. */
+/** Pending launch targets from getApp(running:false): appHandle -> desktopEntry. */
+const pendingLaunches = new Map()
+
+/** Snapshot ownership: snapshotId -> { backend: 'cdp' | 'atspi' | 'none', appHandle, windowId, session? }. */
+const snapshotOwners = new Map()
+
+/** Last captured X11 screenshot geometry per windowId so clipped offscreen offsets stay aligned. */
 const captureOffsets = new Map()
 
 /** Request IDs already cancelled so late replies are never emitted twice. */
@@ -70,7 +95,6 @@ async function readExecutablePath(pid) {
   if (!pid || pid <= 0) return undefined
   try {
     const resolved = await readlink(`/proc/${pid}/exe`)
-    // Linux marks deleted binaries with " (deleted)"; strip only when non-empty.
     return resolved && resolved.length > 0 ? resolved : undefined
   } catch {
     return undefined
@@ -150,10 +174,6 @@ async function resolveTargetWindow(params, { requireExplicit = false } = {}) {
   return windows.find((win) => win.windowId === focused) ?? windows[0]
 }
 
-/**
- * Convert incoming window-local coordinates (from Host CuaCoordinates or direct relative test calls)
- * into raw X11 window-local coordinates, accounting for any off-screen crop offset from the latest screenshot.
- */
 function toWindowLocalPoint(win, x, y, relative = false) {
   const cached = captureOffsets.get(win.windowId)
   const refW = cached?.width ?? win.bounds.width
@@ -182,12 +202,60 @@ function buildCombo(modifiers, key) {
   return mods.length > 0 ? `${mods.join('+')}+${key}` : String(key)
 }
 
-function isPurePrintableAscii(text) {
-  return /^[\x20-\x7e]*$/.test(text)
+/** Matches printable ASCII plus \r, \n, \t (handled natively by x11.typeAscii). */
+function isAsciiWithWhitespace(text) {
+  return /^[\x20-\x7e\r\n\t]*$/.test(text)
+}
+
+function registerSnapshot(snapshotId, meta) {
+  // Evict older snapshots belonging to the same appHandle (official guidance.js:26).
+  for (const [sid, existing] of snapshotOwners.entries()) {
+    if (existing.appHandle === meta.appHandle) snapshotOwners.delete(sid)
+  }
+  snapshotOwners.set(snapshotId, meta)
+}
+
+function requireSnapshotOwner(params) {
+  const snapshotId = params.snapshotId
+  if (typeof snapshotId !== 'string' || !snapshotId) {
+    throw new HelperError('STALE_SNAPSHOT', 'A valid snapshotId from getState is required')
+  }
+  const owner = snapshotOwners.get(snapshotId)
+  if (!owner || (params.appHandle && owner.appHandle !== params.appHandle)) {
+    throw new HelperError('STALE_SNAPSHOT', `Snapshot ${JSON.stringify(snapshotId)} is stale or belongs to another app; call getState again`)
+  }
+  if (owner.backend === 'cdp') {
+    if (!owner.session?.isOpen || !owner.session.snapshots.has(snapshotId)) {
+      snapshotOwners.delete(snapshotId)
+      throw new HelperError('STALE_SNAPSHOT', `CDP snapshot ${JSON.stringify(snapshotId)} is no longer valid; call getState again`)
+    }
+    return owner
+  }
+  if (owner.backend === 'atspi') {
+    if (!atspiClient.hasSnapshot(snapshotId)) {
+      snapshotOwners.delete(snapshotId)
+      throw new HelperError('STALE_SNAPSHOT', `AT-SPI snapshot ${JSON.stringify(snapshotId)} is no longer valid; call getState again`)
+    }
+    return owner
+  }
+  throw new HelperError('ELEMENT_ACTION_UNAVAILABLE', 'No accessibility tree backend backed this snapshot; capture a screenshot and use coordinates')
+}
+
+/** Emit a Host-recognized screenshot diagnostic record without interfering with reply frames. */
+function emitDiagnostic(requestId, stage, startedMs, errorCode = undefined) {
+  if (!requestId) return
+  const payload = {
+    type: 'diagnostic',
+    requestId: String(requestId),
+    stage,
+    elapsedMs: Math.max(0, Math.round(performance.now() - startedMs)),
+    ...(errorCode ? { errorCode } : {}),
+  }
+  process.stdout.write(`${JSON.stringify(payload)}\n`)
 }
 
 /**
- * Execute an input action wrapped in before/after RGBA pixel capture so the model
+ * Execute an X11 input action wrapped in before/after RGBA pixel capture so the model
  * sees whether the window visibly reacted rather than getting a blind success.
  */
 async function withVisualVerify(wid, actionFn) {
@@ -246,17 +314,37 @@ async function withVisualVerify(wid, actionFn) {
   }
 }
 
+/** Try running an operation over CDP first; on transport drop, cleanly degrade to fallback. */
+async function tryCdp(win, fn) {
+  const session = await cdpBridge.resolveForWindow(win)
+  if (!session) return { handled: false }
+  try {
+    return { handled: true, result: await fn(session) }
+  } catch (error) {
+    if (error?.code === 'CDP_CLOSED' || error?.code === 'CDP_UNAVAILABLE' || error?.code === 'CDP_TIMEOUT') {
+      cdpBridge.sessionsByWindow.delete(win.windowId)
+      await session.close().catch(() => {})
+      return { handled: false }
+    }
+    throw error
+  }
+}
+
 const handlers = {
   async getCapabilities() {
     x11.assertX11Environment()
-    const screen = await x11.screenSize()
+    const [screen, locked, atspiOk] = await Promise.all([
+      x11.screenSize(),
+      isSessionLocked(),
+      atspiClient.isAvailable().catch(() => false),
+    ])
     return {
       platform: 'linux',
-      permissions: { accessibility: true, screenRecording: true },
+      permissions: { accessibility: Boolean(atspiOk), screenRecording: true },
       appLevelAccessibility: false,
       systemPointer: true,
       keyboard: ['window'],
-      sessionLocked: false,
+      sessionLocked: locked,
       methods: SUPPORTED_METHODS,
       coordinateSpace: 'screenshot-pixels',
       browser: false,
@@ -277,43 +365,19 @@ const handlers = {
     return [...byPid.values()]
   },
 
-  /** FoundAppsResult: Array<{ id, displayName, path, isRunning: true, pid }> */
+  /** FoundAppsResult: running apps (isRunning: true, pid) + installed .desktop apps (isRunning: false). */
   async findApps(params) {
-    const query = String(params.query ?? '').trim().toLowerCase()
+    const query = String(params.query ?? '').trim()
     const limit = Number.isInteger(params.maxAppMatches) && params.maxAppMatches > 0 ? params.maxAppMatches : 20
-    const windows = await x11.listWindows()
-    const byPid = new Map()
-    for (const win of windows) {
-      if (win.pid === null || win.pid <= 0) continue
-      if (!byPid.has(win.pid)) {
-        const exePath = await readExecutablePath(win.pid)
-        byPid.set(win.pid, {
-          id: String(win.pid),
-          displayName: win.appName,
-          path: exePath || win.appName,
-          isRunning: true,
-          pid: win.pid,
-          titles: [win.title],
-        })
-      } else {
-        byPid.get(win.pid).titles.push(win.title)
-      }
-    }
-    const matches = []
-    for (const item of byPid.values()) {
-      const hay = [item.displayName, item.path, ...item.titles].join('\n').toLowerCase()
-      if (query === '' || hay.includes(query)) {
-        const { titles: _titles, ...publicEntry } = item
-        matches.push(publicEntry)
-        if (matches.length >= limit) break
-      }
-    }
-    return matches
+    const allWindows = await x11.listWindows()
+    // FoundAppsResult requires positive pid whenever isRunning === true.
+    const runningWithPid = allWindows.filter((w) => w.pid !== null && w.pid > 0)
+    return desktopApps.findApps(query, runningWithPid, limit)
   },
 
   /**
-   * Returns merged AppResult + { authorization: ApplicationAuthorizationResult }.
-   * Host parses both schemas from the same object and triggers user approval via ApplicationAccess.select().
+   * Returns merged AppResult + { authorization, applicationIcon? }.
+   * Supports both running X11 applications and stopped installed .desktop apps (running: false -> launchApp).
    */
   async getApp(params) {
     const selector = String(params.selector ?? '').trim()
@@ -347,33 +411,72 @@ const handlers = {
       matched = found?.win ?? null
     }
 
-    if (!matched) {
-      throw new HelperError('APP_NOT_FOUND', `No running X11 application/window matches ${JSON.stringify(selector)}`)
+    if (matched) {
+      const exePath = await readExecutablePath(matched.pid)
+      const persistable = Boolean(exePath)
+      const identitySeed = exePath ? `linux-exe:${exePath}` : `linux-app:${matched.appName}`
+      const id = createHash('sha256').update(identitySeed).digest('hex')
+      const appHandle = matched.pid ? `pid:${matched.pid}` : `window:${matched.windowId}`
+
+      handleTable.set(appHandle, {
+        pid: matched.pid,
+        appName: matched.appName,
+        windowId: matched.windowId,
+      })
+
+      const icon = await getWindowIcon(matched.windowId, x11).catch(() => undefined)
+      return {
+        appHandle,
+        name: matched.appName,
+        running: true,
+        authorization: {
+          id,
+          name: matched.appName,
+          ...(exePath ? { executablePath: exePath } : {}),
+          persistable,
+        },
+        ...(icon ? { applicationIcon: icon } : {}),
+      }
     }
 
-    const exePath = await readExecutablePath(matched.pid)
-    // Identity omits volatile PID so persistent ("Always allow") grants survive app restarts.
-    const persistable = Boolean(exePath)
-    const identitySeed = exePath ? `linux-exe:${exePath}` : `linux-app:${matched.appName}`
-    const id = createHash('sha256').update(identitySeed).digest('hex')
-    const appHandle = matched.pid ? `pid:${matched.pid}` : `window:${matched.windowId}`
+    // Fallback: look up installed .desktop applications (returns running: false; Host calls launchApp after consent).
+    const installed = await desktopApps.resolveInstalledApp(selector)
+    if (!installed) {
+      throw new HelperError('APP_NOT_FOUND', `No running or installed Linux application matches ${JSON.stringify(selector)}`)
+    }
+    pendingLaunches.set(installed.appHandle, installed.desktopEntry)
+    const icon = await getIconForDesktopEntry(installed.desktopEntry).catch(() => undefined)
+    return {
+      appHandle: installed.appHandle,
+      name: installed.name,
+      running: false,
+      authorization: installed.authorization,
+      ...(icon ? { applicationIcon: icon } : {}),
+    }
+  },
 
+  /**
+   * Host-only continuation invoked after user consents to a non-running getApp() match.
+   * MUST echo the exact same appHandle issued by getApp (enforced by dsh-cua/lib/index.js:2014).
+   */
+  async launchApp(params) {
+    await assertSessionUnlocked()
+    const appHandle = params.appHandle
+    const entry = pendingLaunches.get(appHandle)
+    if (!entry) {
+      throw new HelperError('APP_NOT_FOUND', `No pending launch record for ${JSON.stringify(appHandle)}`)
+    }
+    const launched = await desktopApps.launchDesktopApp(entry, x11, { timeoutMs: 15_000 })
+    pendingLaunches.delete(appHandle)
     handleTable.set(appHandle, {
-      pid: matched.pid,
-      appName: matched.appName,
-      windowId: matched.windowId,
+      pid: launched.pid,
+      appName: launched.appName,
+      windowId: launched.windowId,
     })
-
     return {
       appHandle,
-      name: matched.appName,
+      name: entry.displayName,
       running: true,
-      authorization: {
-        id,
-        name: matched.appName,
-        ...(exePath ? { executablePath: exePath } : {}),
-        persistable,
-      },
     }
   },
 
@@ -383,14 +486,19 @@ const handlers = {
     return windows.map(toPublicWindow)
   },
 
-  /** StateResult matching official schema and strict appHandle/windowId echo checks. */
+  /**
+   * StateResult with real accessibility tree (CDP AX tree for debuggable browsers, AT-SPI 2 for native apps).
+   */
   async getState(params) {
+    await assertSessionUnlocked()
     const appHandle = params.appHandle
     const windows = await listAppWindows(appHandle)
     const requestedWindowId = params.windowId ?? null
+    let targetWin = null
+
     if (requestedWindowId !== null) {
-      const exists = windows.some((w) => w.windowId === requestedWindowId)
-      if (!exists) {
+      targetWin = windows.find((w) => w.windowId === requestedWindowId) ?? null
+      if (!targetWin) {
         const direct = await x11.windowInfo(requestedWindowId)
         if (!direct) {
           throw new HelperError('WINDOW_GONE', `Window ${requestedWindowId} no longer exists; list windows again`)
@@ -400,27 +508,139 @@ const handlers = {
           throw new HelperError('WINDOW_MISMATCH', `Window ${requestedWindowId} does not belong to ${appHandle}`)
         }
         windows.push(direct)
+        targetWin = direct
+      }
+    } else if (windows.length > 0) {
+      const focusedId = await x11.focusedWindowId()
+      targetWin = windows.find((w) => w.windowId === focusedId) ?? windows[0]
+    }
+
+    const maxElements = Number.isInteger(params.maxElements) ? params.maxElements : 2000
+    const maxDepth = Number.isInteger(params.maxDepth) ? params.maxDepth : 25
+    const includeMenus = params.includeMenus === true
+    const details = params.details === true
+
+    let snapshotId = `snap-${randomUUID()}`
+    let tree = ''
+    let truncated = false
+    let backendMeta = { backend: 'none', appHandle, windowId: targetWin?.windowId ?? null }
+
+    if (targetWin) {
+      // Tier 1: CDP AX tree for Chromium/Electron windows with a debug port
+      const cdpAttempt = await tryCdp(targetWin, (session) =>
+        session.observe({ maxElements, maxDepth, details }),
+      ).catch(() => ({ handled: false }))
+
+      if (cdpAttempt.handled && cdpAttempt.result?.tree) {
+        snapshotId = cdpAttempt.result.snapshotId
+        tree = cdpAttempt.result.tree
+        truncated = Boolean(cdpAttempt.result.truncated)
+        const session = cdpBridge.sessionsByWindow.get(targetWin.windowId)
+        backendMeta = { backend: 'cdp', appHandle, windowId: targetWin.windowId, session }
+      } else if (await atspiClient.isAvailable().catch(() => false)) {
+        // Tier 2: AT-SPI 2 tree for GTK/Qt/Firefox/LibreOffice/native desktop apps
+        try {
+          const obs = await atspiClient.observe({
+            appKey: appHandle,
+            window: {
+              pid: targetWin.pid,
+              title: targetWin.title,
+              windowId: targetWin.windowId,
+              appName: targetWin.appName,
+              allowDescendants: true,
+            },
+            maxElements,
+            maxDepth,
+            includeMenus,
+            details,
+          })
+          snapshotId = obs.snapshotId
+          tree = obs.tree || ''
+          truncated = Boolean(obs.truncated)
+          backendMeta = { backend: 'atspi', appHandle, windowId: targetWin.windowId }
+        } catch {
+          // App may not expose AT-SPI nodes; gracefully keep tree="" so screenshot workflow still works.
+        }
       }
     }
+
+    registerSnapshot(snapshotId, backendMeta)
     const focused = await x11.focusedWindowId()
     return {
       appHandle,
       windowId: requestedWindowId,
       focusedWindowId: focused,
-      snapshotId: `snap-${randomUUID()}`,
-      tree: '',
+      snapshotId,
+      tree,
       windows: windows.map(toPublicWindow),
-      truncated: false,
+      truncated,
     }
   },
 
+  async listActions(params) {
+    await assertSessionUnlocked()
+    const owner = requireSnapshotOwner(params)
+    if (owner.backend === 'cdp') {
+      return owner.session.listActions(params.snapshotId, params.elementId)
+    }
+    return atspiClient.listActions(params.snapshotId, params.elementId)
+  },
+
+  async invoke(params) {
+    await assertSessionUnlocked()
+    const owner = requireSnapshotOwner(params)
+    if (owner.backend === 'cdp') {
+      return owner.session.invokeElement(params.snapshotId, params.elementId)
+    }
+    const res = await atspiClient.invoke(params.snapshotId, params.elementId)
+    return { dispatched: Boolean(res?.dispatched), foregroundChanged: false }
+  },
+
+  async performAction(params) {
+    await assertSessionUnlocked()
+    const owner = requireSnapshotOwner(params)
+    if (owner.backend === 'cdp') {
+      return owner.session.performElementAction(params.snapshotId, params.elementId, params.action, params.argument)
+    }
+    const res = await atspiClient.performAction(params.snapshotId, params.elementId, params.action, params.argument)
+    return { dispatched: Boolean(res?.dispatched), foregroundChanged: false }
+  },
+
+  async setValue(params) {
+    await assertSessionUnlocked()
+    const owner = requireSnapshotOwner(params)
+    if (owner.backend === 'cdp') {
+      return owner.session.setElementValue(params.snapshotId, params.elementId, params.value)
+    }
+    const res = await atspiClient.setValue(params.snapshotId, params.elementId, params.value)
+    return { dispatched: Boolean(res?.dispatched), foregroundChanged: false }
+  },
+
+  async selectText(params) {
+    await assertSessionUnlocked()
+    const owner = requireSnapshotOwner(params)
+    const opts = {
+      text: params.text,
+      ...(params.prefix !== undefined ? { prefix: params.prefix } : {}),
+      ...(params.suffix !== undefined ? { suffix: params.suffix } : {}),
+      ...(params.selectionType !== undefined ? { selectionType: params.selectionType } : {}),
+    }
+    if (owner.backend === 'cdp') {
+      return owner.session.selectElementText(params.snapshotId, params.elementId, opts)
+    }
+    const res = await atspiClient.selectText(params.snapshotId, params.elementId, opts)
+    return { dispatched: Boolean(res?.dispatched), foregroundChanged: false }
+  },
+
   async activate(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params)
     const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     return { dispatched: true, foregroundChanged }
   },
 
   async show(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params)
     const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     return {
@@ -430,34 +650,75 @@ const handlers = {
     }
   },
 
-  /** NativeScreenshotResult: coordinateSpace MUST be "window-pixels" (Host converts to "screenshot-pixels"). */
-  async screenshot(params) {
-    const target = await resolveTargetWindow(params, { requireExplicit: true })
-    const shot = await x11.screenshot(target.windowId)
-    captureOffsets.set(target.windowId, {
-      offsetX: shot.offsetX,
-      offsetY: shot.offsetY,
-      width: shot.width,
-      height: shot.height,
-    })
-    return {
-      mimeType: 'image/png',
-      data: shot.png.toString('base64'),
-      pixelWidth: shot.width,
-      pixelHeight: shot.height,
-      windowId: target.windowId,
-      bounds: {
-        x: shot.x,
-        y: shot.y,
+  /** NativeScreenshotResult: CDP Page.captureScreenshot (occlusion-free) -> X11 root GetImage crop. */
+  async screenshot(params, requestId) {
+    await assertSessionUnlocked()
+    const started = performance.now()
+    emitDiagnostic(requestId, 'capture.start', started)
+    try {
+      const target = await resolveTargetWindow(params, { requireExplicit: true })
+      const cdpAttempt = await tryCdp(target, (session) => session.screenshot(target.bounds))
+      if (cdpAttempt.handled) {
+        emitDiagnostic(requestId, 'capture.cdp.done', started)
+        return cdpAttempt.result
+      }
+      const shot = await x11.screenshot(target.windowId)
+      captureOffsets.set(target.windowId, {
+        offsetX: shot.offsetX,
+        offsetY: shot.offsetY,
         width: shot.width,
         height: shot.height,
-      },
-      coordinateSpace: 'window-pixels',
+      })
+      emitDiagnostic(requestId, 'capture.x11.done', started)
+      return {
+        mimeType: 'image/png',
+        data: shot.png.toString('base64'),
+        pixelWidth: shot.width,
+        pixelHeight: shot.height,
+        windowId: target.windowId,
+        bounds: {
+          x: shot.x,
+          y: shot.y,
+          width: shot.width,
+          height: shot.height,
+        },
+        coordinateSpace: 'window-pixels',
+      }
+    } catch (error) {
+      emitDiagnostic(requestId, 'capture.error', started, error?.code || 'HELPER_FAILED')
+      throw error
     }
   },
 
   async click(params) {
+    await assertSessionUnlocked()
+    // Element-targeted click: strictly semantic (CDP / AT-SPI), NEVER silently falls back to XTEST pointer!
+    if (params.elementId !== undefined) {
+      const owner = requireSnapshotOwner(params)
+      const opts = {
+        mouseButton: params.mouseButton ?? 'left',
+        clickCount: params.clickCount ?? 1,
+        modifiers: params.modifiers ?? [],
+        holdMs: Number.isFinite(params.holdMs) ? Math.max(0, Math.round(params.holdMs)) : 0,
+      }
+      if (owner.backend === 'cdp') {
+        return owner.session.elementClick(params.snapshotId, params.elementId, opts)
+      }
+      const res = await atspiClient.elementClick(params.snapshotId, params.elementId, opts)
+      return { dispatched: Boolean(res?.dispatched), foregroundChanged: false }
+    }
+
     const target = await resolveTargetWindow(params, { requireExplicit: true })
+    const cdpAttempt = await tryCdp(target, (session) =>
+      session.click(params.x, params.y, {
+        mouseButton: params.mouseButton ?? 'left',
+        clickCount: params.clickCount === 2 ? 2 : 1,
+        modifiers: params.modifiers ?? [],
+        holdMs: Number.isFinite(params.holdMs) ? Math.max(0, Math.round(params.holdMs)) : 0,
+      }),
+    )
+    if (cdpAttempt.handled) return cdpAttempt.result
+
     const pt = toWindowLocalPoint(target, params.x, params.y, params.relative)
     const button = mouseButtonNumber(params.mouseButton)
     const count = params.clickCount === 2 ? 2 : 1
@@ -471,14 +732,34 @@ const handlers = {
   },
 
   async mouseMove(params) {
-    // Never silently move the physical pointer unless Host MouseControl approved useSystemPointer: true.
+    await assertSessionUnlocked()
+    // 1. Element-targeted hover: zero-pointer accessibility route (CDP / AT-SPI)
+    if (params.elementId !== undefined && params.useSystemPointer !== true) {
+      const owner = requireSnapshotOwner(params)
+      if (owner.backend === 'cdp') {
+        return owner.session.elementHover(params.snapshotId, params.elementId)
+      }
+      const res = await atspiClient.elementHover(params.snapshotId, params.elementId)
+      return {
+        dispatched: Boolean(res?.dispatched),
+        foregroundChanged: false,
+        hoverRoute: 'accessibility',
+        systemPointerMoved: false,
+      }
+    }
+
+    const target = await resolveTargetWindow(params, { requireExplicit: true })
+    // 2. Coordinate hover without explicit system pointer: allow CDP virtual hover; refuse X11 physical move.
     if (params.useSystemPointer !== true) {
+      const cdpAttempt = await tryCdp(target, (session) => session.mouseMove(params.x, params.y))
+      if (cdpAttempt.handled) return cdpAttempt.result
       throw new HelperError(
         'HOVER_REQUIRES_SYSTEM_POINTER',
-        'Linux X11 has no accessibility hover route; pass useSystemPointer: true to request system pointer movement.',
+        'Coordinate hover on non-CDP X11 windows requires useSystemPointer: true (or use an elementId from getState).',
       )
     }
-    const target = await resolveTargetWindow(params, { requireExplicit: true })
+
+    // 3. Explicit system pointer movement (already approved by Host MouseControl).
     const pt = toWindowLocalPoint(target, params.x, params.y, params.relative)
     await x11.movePointer(target.windowId, pt.x, pt.y)
     return {
@@ -489,13 +770,25 @@ const handlers = {
   },
 
   async drag(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params, { requireExplicit: true })
+    const durationMs = Number.isFinite(params.durationMs) ? params.durationMs : 400
+    const steps = Number.isFinite(params.steps) ? params.steps : 20
+
+    const cdpAttempt = await tryCdp(target, (session) =>
+      session.drag(params.fromX, params.fromY, params.toX, params.toY, {
+        mouseButton: params.mouseButton ?? 'left',
+        modifiers: params.modifiers ?? [],
+        durationMs,
+        steps,
+      }),
+    )
+    if (cdpAttempt.handled) return cdpAttempt.result
+
     const from = toWindowLocalPoint(target, params.fromX, params.fromY, params.relative)
     const to = toWindowLocalPoint(target, params.toX, params.toY, params.relative)
     const button = mouseButtonNumber(params.mouseButton)
     const modifiers = params.modifiers ?? []
-    const durationMs = Number.isFinite(params.durationMs) ? params.durationMs : 400
-    const steps = Number.isFinite(params.steps) ? params.steps : 20
     const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     return withVisualVerify(target.windowId, async () => {
       await x11.drag(target.windowId, from.x, from.y, to.x, to.y, { button, modifiers, durationMs, steps })
@@ -504,27 +797,32 @@ const handlers = {
   },
 
   async scroll(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params, { requireExplicit: true })
-    const pt = toWindowLocalPoint(target, params.x, params.y, params.relative)
     const dx = Math.trunc(Number(params.deltaLinesX ?? 0))
     const dy = Math.trunc(Number(params.deltaLinesY ?? 0))
     if (dx === 0 && dy === 0) {
       throw new HelperError('INVALID_ARGUMENT', 'At least one of deltaLinesX or deltaLinesY must be non-zero')
     }
+
+    const cdpAttempt = await tryCdp(target, (session) => session.scroll(params.x, params.y, dx, dy))
+    if (cdpAttempt.handled) return cdpAttempt.result
+
+    const pt = toWindowLocalPoint(target, params.x, params.y, params.relative)
     const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     return withVisualVerify(target.windowId, async () => {
-      if (dy !== 0) {
-        await x11.scroll(target.windowId, pt.x, pt.y, { notches: Math.abs(dy), axis: 'v', dir: dy > 0 ? 1 : -1 })
-      }
-      if (dx !== 0) {
-        await x11.scroll(target.windowId, pt.x, pt.y, { notches: Math.abs(dx), axis: 'h', dir: dx > 0 ? 1 : -1 })
-      }
+      // Official contract (guidance.js:39): positive deltaLinesY reveals above, positive deltaLinesX reveals left.
+      await x11.scrollLines(target.windowId, pt.x, pt.y, dx, dy)
       return { foregroundChanged }
     })
   },
 
   async pressKey(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params)
+    const cdpAttempt = await tryCdp(target, (session) => session.pressKey(params.key, params.modifiers ?? []))
+    if (cdpAttempt.handled) return cdpAttempt.result
+
     const combo = buildCombo(params.modifiers, params.key)
     const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     return withVisualVerify(target.windowId, async () => {
@@ -534,26 +832,41 @@ const handlers = {
   },
 
   async sendKeyEvent(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params)
     const direction = params.direction === 'up' ? 'up' : 'down'
+    const cdpAttempt = await tryCdp(target, (session) => session.sendKeyEvent(params.key, direction))
+    if (cdpAttempt.handled) return cdpAttempt.result
+
     const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     await x11.sendKeyEvent(params.key, direction, target.windowId)
     return { dispatched: true, foregroundChanged }
   },
 
+  /** Host-only cleanup endpoint invoked by backend.sendKeyEvent on abort/error to prevent stuck keys. */
+  async releaseHeldKeys() {
+    await x11.releaseAllHeldKeys()
+    return { released: true }
+  },
+
   async typeText(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params)
     const text = String(params.text ?? '')
-    const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     if (text.length === 0) {
       return {
         dispatched: true,
-        foregroundChanged,
+        foregroundChanged: false,
         visual: { changed: false, ratio: 0, verified: true },
       }
     }
+
+    const cdpAttempt = await tryCdp(target, (session) => session.typeText(text))
+    if (cdpAttempt.handled) return cdpAttempt.result
+
+    const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     return withVisualVerify(target.windowId, async () => {
-      if (isPurePrintableAscii(text)) {
+      if (isAsciiWithWhitespace(text)) {
         await x11.typeAscii(text, target.windowId)
       } else {
         await pasteViaClipboard(target.windowId, text, x11)
@@ -563,11 +876,14 @@ const handlers = {
   },
 
   async paste(params) {
+    await assertSessionUnlocked()
     const target = await resolveTargetWindow(params)
     const text = String(params.text ?? '')
+    const format = params.format === 'html' ? 'html' : 'text'
     const { foregroundChanged } = await x11.ensureOnTop(target.windowId)
     return withVisualVerify(target.windowId, async () => {
       await pasteViaClipboard(target.windowId, text, x11, {
+        format,
         maxBytes: params.maxClipboardBytes,
         readTimeoutMs: params.pasteReadTimeoutMs,
       })
@@ -575,50 +891,22 @@ const handlers = {
     })
   },
 
-  async selectText() {
-    throw new HelperError('UNSUPPORTED', 'selectText is not supported on Linux X11; use pressKey with ctrl+a')
-  },
-
-  async setValue() {
-    throw new HelperError('UNSUPPORTED', 'setValue requires an accessibility tree; focus the control and use typeText')
-  },
-
-  async getAccessibilityTree() {
-    throw new HelperError('UNSUPPORTED', 'Linux X11 provider does not expose an accessibility tree; use screenshot instead')
-  },
-
-  async listActions() {
-    throw new HelperError('UNSUPPORTED', 'Linux X11 provider does not expose accessibility actions; use click with screenshot pixels')
-  },
-
-  async performAction() {
-    throw new HelperError('UNSUPPORTED', 'Linux X11 provider does not expose accessibility actions; use click with screenshot pixels')
-  },
-
-  async invoke() {
-    throw new HelperError('UNSUPPORTED', 'Linux X11 provider does not expose accessibility actions; use click with screenshot pixels')
-  },
-
-  async launchApp() {
-    throw new HelperError('UNSUPPORTED', 'launchApp is not implemented on the Linux X11 provider; launch the application first')
-  },
-
   async permissionStatus() {
     x11.assertX11Environment()
-    return { accessibility: true, screenRecording: true }
+    const atspiOk = await atspiClient.isAvailable().catch(() => false)
+    return { accessibility: Boolean(atspiOk), screenRecording: true }
   },
 
   async requestPermission() {
-    x11.assertX11Environment()
-    return { accessibility: true, screenRecording: true }
+    return handlers.permissionStatus()
   },
 
   async openPermissionSettings() {
     throw new HelperError('UNSUPPORTED', 'Linux X11 has no system privacy dialog for computer use permissions')
   },
 
-  async applicationIcons() {
-    return {}
+  async applicationIcons(params) {
+    return getIconsByPaths(params?.paths ?? [])
   },
 }
 
@@ -640,7 +928,7 @@ async function dispatch(message) {
     return
   }
   try {
-    const result = await handler(params ?? {})
+    const result = await handler(params ?? {}, id)
     if (cancelledIds.has(id)) {
       cancelledIds.delete(id)
       return
@@ -679,6 +967,7 @@ process.stdin.on('data', (chunk) => {
       if (message && message.type === 'cancel') {
         // Acknowledge cancel immediately so Host graceMs timer does not kill the connection.
         cancelledIds.add(message.id)
+        x11.releaseAllHeldKeys().catch(() => {})
         send({ id: message.id, result: { cancelled: true } })
       } else {
         tail = tail.then(() => dispatch(message)).catch(() => {})
@@ -688,9 +977,14 @@ process.stdin.on('data', (chunk) => {
   }
 })
 
-// The Host closes stdin to retire this helper; let in-flight work answer before closing X11 and exiting.
+// The Host closes stdin to retire this helper; let in-flight work answer before releasing resources.
 process.stdin.on('end', () => {
-  tail.finally(() => {
+  tail.finally(async () => {
+    await Promise.allSettled([
+      x11.releaseAllHeldKeys(),
+      atspiClient.close(),
+      cdpBridge.close(),
+    ])
     x11.close()
     process.exit(0)
   })

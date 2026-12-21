@@ -1,7 +1,7 @@
 {
   "name": "dsh-cua-linux",
-  "description": "Linux X11 Computer Use provider for DeepSeek Harness (XTEST + GetImage)",
-  "version": "0.1.0",
+  "description": "Linux X11 Computer Use provider for DeepSeek Harness (CDP + AT-SPI 2 + XTEST/GetImage)",
+  "version": "0.2.0",
   "icon": "./icon.svg",
   "type": "module",
   "main": "src/index.js",
@@ -24,7 +24,7 @@
   ],
   "license": "MIT",
   "scripts": {
-    "check": "node --check src/index.js && node --check src/helper.mjs && node --check src/lib/*.js",
+    "check": "node --check src/index.js && node --check src/helper.mjs && node --check src/lib/*.js && python3 -c \"import py_compile; py_compile.compile('src/lib/atspi-daemon.py', cfile='/tmp/dsh-cua-atspi-daemon.pyc', doraise=True)\"",
     "smoke:x11": "node scripts/smoke-x11.mjs",
     "test": "node --test --test-concurrency=1 tests/*.test.mjs"
   },
@@ -41,13 +41,17 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-cua": ">=0.2.2-rc.1 <0.3.0-0"
+    "@deepseek-ai/dsh-cua": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/schemastery": "~3.19.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
       "optional": true
     },
     "@deepseek-ai/dsh-cua": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
       "optional": true
     }
   }

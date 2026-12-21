@@ -24,6 +24,7 @@ SOFTWARE.
 
 Third-Party Notices
 
-`src/lib/x11.js`, `src/lib/png.js`, and `src/lib/verify.js` are derived from
+`src/lib/x11.js`, `src/lib/png.js`, `src/lib/verify.js`, `src/lib/cdp.js`, and
+`src/lib/atspi-daemon.py` include code or design derived from
 `ethanrise/dsh-cua-linux` (https://github.com/ethanrise/dsh-cua-linux),
 licensed under the MIT License.

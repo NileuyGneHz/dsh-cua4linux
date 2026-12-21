@@ -1,6 +1,6 @@
-# Linux X11 Computer Use bundle:
+# Linux X11 Computer Use bundle (v0.2.0):
 # Registers the exclusive provider slot, mounts the Linux X11 provider backed by
-# src/helper.mjs (pure X11 GetImage + XTEST + xclip + pixel verify), and enables
+# src/helper.mjs (three-tier CDP + AT-SPI 2 + X11 XTEST/GetImage), and enables
 # the shared @deepseek-ai/dsh-cua UI marker.
 
 - insert:
@@ -16,8 +16,14 @@
         # agent presets receive the `cua` tool.
         agentPreset: false
         # Ask once per session before mouseMove({ useSystemPointer: true }) moves
-        # the physical pointer. Does not prompt on ordinary click/drag/scroll.
+        # the physical pointer. Non-intrusive CDP/AT-SPI hover does not prompt.
         requireSystemPointerApproval: true
+        # Optional: uncomment to isolate CUA inside a virtual Xephyr/Xvfb display.
+        # display: ':99'
+        # Optional: DevTools ports probed for Chromium/Edge/Electron zero-pointer CDP.
+        cdpPorts:
+          - 9222
+          - 9223
     # Shared CUA UI marker from the base DSH installation.
     - id: ui-cua
       name: '@deepseek-ai/dsh-cua'

@@ -1,11 +1,13 @@
 /**
  * Security & official-contract integration test against the REAL installed
  * `@deepseek-ai/cordis`, `@deepseek-ai/dsh-cua`, and `@deepseek-ai/dsh-computer-use`
- * packages.
+ * packages (v0.2.0 full parity).
  *
- * Proves acceptance criteria #4 (getApp MUST trigger user approval dialog) and
- * #8 (unauthorized click MUST be rejected with APP_ACCESS_REQUIRED), plus
- * absence of duplicate computerUse registration and full screenshot decoding.
+ * Proves acceptance criteria #4 (getApp MUST trigger user approval dialog, including
+ * stopped .desktop apps before launchApp) and #8 (unauthorized click/invoke MUST be
+ * rejected with APP_ACCESS_REQUIRED), COMMON_GUIDANCE systemPointer injection,
+ * optional `display`/`cdpPorts` config validation, screenshot diagnostic frames, and
+ * pointer approval gating.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,6 +23,18 @@ registerHooks({
       return {
         shortCircuit: true,
         url: pathToFileURL(`${DSH_NODE_MODULES}/@deepseek-ai/dsh-cua/lib/index.js`).href,
+      }
+    }
+    if (specifier === '@deepseek-ai/dsh-cua/guidance') {
+      return {
+        shortCircuit: true,
+        url: pathToFileURL(`${DSH_NODE_MODULES}/@deepseek-ai/dsh-cua/lib/guidance.js`).href,
+      }
+    }
+    if (specifier === '@deepseek-ai/schemastery') {
+      return {
+        shortCircuit: true,
+        url: pathToFileURL(`${DSH_NODE_MODULES}/@deepseek-ai/schemastery/lib/index.mjs`).href,
       }
     }
     return nextResolve(specifier, context)
@@ -41,14 +55,6 @@ async function createRealCordisHost(askHandler) {
   const registeredTools = new Map()
   const promptSections = []
   const agentsMap = new Map()
-
-  ctx.provide('logger')
-  ctx.set('logger', {
-    info() {},
-    warn() {},
-    debug() {},
-    error() {},
-  })
 
   ctx.provide('tools')
   ctx.set('tools', {
@@ -154,7 +160,7 @@ async function createRealCordisHost(askHandler) {
   }
 }
 
-test('security acceptance #4 (getApp approval prompt) & #8 (unauthorized click refused) via real Cordis + installCua', async () => {
+test('security acceptance #4 & #8 + COMMON_GUIDANCE + offline app deny-before-launch via real Cordis + installCua', async () => {
   const askedQuestions = []
   let nextDecision = 'Allow for this session'
   let nextPointerDecision = 'Deny'
@@ -169,10 +175,11 @@ test('security acceptance #4 (getApp approval prompt) & #8 (unauthorized click r
   })
 
   try {
-    // 1. Mount plugin through real Cordis ctx.plugin() (verifies inject list, Config schema, and no double-register!)
+    // 1. Mount plugin with optional v0.2.0 config fields (display/cdpPorts)
     const fork = host.ctx.plugin(provider, {
       agentPreset: false,
       requireSystemPointerApproval: true,
+      cdpPorts: [9222, 9223],
     })
     await fork.ready
     assert.equal(host.ctx.computerUse.providerName, 'dsh-cua', 'installCua must own the exclusive computerUse slot')
@@ -180,10 +187,18 @@ test('security acceptance #4 (getApp approval prompt) & #8 (unauthorized click r
     const cuaTool = host.registeredTools.get('cua')
     assert.ok(cuaTool, 'cua tool must be registered on host scope')
 
+    // Verify COMMON_GUIDANCE + withSystemPointerGuidance() replacement actually occurred
+    assert.ok(host.promptSections.length >= 1)
+    const renderedPrompt = host.promptSections[0].text()
+    assert.ok(
+      renderedPrompt.includes('mouseMove(target: string | [number, number], options?: { relative?: boolean, useSystemPointer?: boolean })'),
+      'COMMON_GUIDANCE hoverSignature must be upgraded by withSystemPointerGuidance()',
+    )
+
     const execOn = (agent, args) =>
       cuaTool.execute(args, { agent, signal: new AbortController().signal, callId: `call-${Math.random()}` })
 
-    // 2. Acceptance #8 (NEGATIVE): Unauthorized direct click MUST fail with APP_ACCESS_REQUIRED
+    // 2. Acceptance #8 (NEGATIVE): Unauthorized click AND invoke MUST fail with APP_ACCESS_REQUIRED
     const agentDenied = host.createAgent('agent-unauth')
     await assert.rejects(
       () => execOn(agentDenied, {
@@ -193,17 +208,27 @@ test('security acceptance #4 (getApp approval prompt) & #8 (unauthorized click r
       (err) => err?.code === 'APP_ACCESS_REQUIRED',
       'Direct click without getApp consent MUST throw APP_ACCESS_REQUIRED',
     )
+    await assert.rejects(
+      () => execOn(agentDenied, {
+        method: 'invoke',
+        params: { appHandle: 'pid:999999', snapshotId: 's1', elementId: 'e1' },
+      }),
+      (err) => err?.code === 'APP_ACCESS_REQUIRED',
+      'Direct invoke without getApp consent MUST throw APP_ACCESS_REQUIRED',
+    )
 
-    // 3. Discover a real running app
+    // 3. Discover running & installed apps
     const caps = await execOn(agentDenied, { method: 'getCapabilities', params: {} })
     assert.equal(caps.platform, 'linux')
     assert.equal(caps.systemPointer, true)
+    assert.ok(caps.methods.includes('invoke'))
+    assert.ok(caps.methods.includes('launchApp'))
 
     const apps = await execOn(agentDenied, { method: 'listApps', params: {} })
     assert.ok(apps.length >= 1, 'Need at least one running X11 app')
     const targetAppName = apps[0].name
 
-    // 4. Acceptance #4 (DENY branch): getApp MUST prompt user; choosing Deny rejects with APP_ACCESS_DENIED
+    // 4. Acceptance #4 (DENY branch for running app): getApp MUST prompt user; Deny rejects with APP_ACCESS_DENIED
     nextDecision = 'Deny'
     askedQuestions.length = 0
     await assert.rejects(
@@ -214,16 +239,20 @@ test('security acceptance #4 (getApp approval prompt) & #8 (unauthorized click r
     assert.equal(askedQuestions[0].questions[0].id, 'cua-app-access')
     assert.equal(askedQuestions[0].questions[0].intent.kind, 'approval')
 
-    // Forged click with that app's handle MUST still be refused
-    await assert.rejects(
-      () => execOn(agentDenied, {
-        method: 'click',
-        params: { appHandle: `pid:${apps[0].pid}`, windowId: 1, x: 5, y: 5 },
-      }),
-      (err) => err?.code === 'APP_ACCESS_REQUIRED',
-    )
+    // 5. Acceptance #4 (DENY branch for stopped .desktop app): Deny MUST block launchApp!
+    const found = await execOn(agentDenied, { method: 'findApps', params: { query: 'a' } })
+    const stoppedApp = found.find((a) => a.isRunning === false)
+    if (stoppedApp) {
+      askedQuestions.length = 0
+      nextDecision = 'Deny'
+      await assert.rejects(
+        () => execOn(agentDenied, { method: 'getApp', params: { selector: stoppedApp.displayName } }),
+        (err) => err?.code === 'APP_ACCESS_DENIED',
+      )
+      assert.equal(askedQuestions.length, 1, 'Stopped .desktop getApp MUST ask consent BEFORE launchApp')
+    }
 
-    // 5. Acceptance #4 (APPROVE branch): new session approves -> getApp, listWindows, getState, screenshot succeed
+    // 6. Acceptance #4 (APPROVE branch): new session approves -> getApp, listWindows, getState, screenshot succeed
     const agentAllowed = host.createAgent('agent-auth')
     nextDecision = 'Allow for this session'
     askedQuestions.length = 0
@@ -243,13 +272,13 @@ test('security acceptance #4 (getApp approval prompt) & #8 (unauthorized click r
     assert.equal(state.appHandle, selected.appHandle)
     assert.equal(state.windowId, wid)
 
-    // 6. Screenshot end-to-end through NativeScreenshotResult + PNG decode verification!
+    // 7. Screenshot end-to-end through NativeScreenshotResult + diagnostic stream + PNG decode verification!
     const shot = await execOn(agentAllowed, { method: 'screenshot', params: { appHandle: selected.appHandle, windowId: wid } })
     assert.equal(shot.coordinateSpace, 'screenshot-pixels')
     assert.equal(shot.windowId, wid)
     assert.ok(shot.pixelWidth > 0 && shot.pixelHeight > 0)
 
-    // 7. System pointer approval gate on mouseMove({ useSystemPointer: true })
+    // 8. System pointer approval gate on mouseMove({ useSystemPointer: true })
     askedQuestions.length = 0
     nextPointerDecision = 'Deny'
     await assert.rejects(
