@@ -127,8 +127,8 @@ dsh plugin --profile dsh-tui add link:/path/to/dsh-cua-linux
 ## 4. 环境依赖与验证
 
 ### 本机运行前置
-- Node.js `>= 22.18`（已实测 `v24.22.3`）
-- X11 会话（`DISPLAY` 已设置）
+- Node.js `>= 22.18`
+- X11 会话
 - 可选增强：
   - AT-SPI 2：`python3-gi` + `gir1.2-atspi-2.0`，且开启 `gsettings set org.gnome.desktop.interface toolkit-accessibility true`
   - Unicode/HTML 剪贴板粘贴：`xclip`
