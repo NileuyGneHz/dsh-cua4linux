@@ -15,6 +15,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "README.md",
     "icon.svg",
     "LICENSE",
     "src",
