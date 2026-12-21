@@ -42,12 +42,15 @@ export function resolveXclip() {
 }
 
 /** 读取当前剪贴板文本；剪贴板为空或不可读时返回 null。 */
-export function readClipboard(timeoutMs = 1000) {
+export function readClipboard(timeoutMs = 1000, { format = 'text' } = {}) {
   const xclip = resolveXclip()
+  const args = format === 'html'
+    ? ['-selection', 'clipboard', '-t', 'text/html', '-o']
+    : ['-selection', 'clipboard', '-o']
   return new Promise((resolve) => {
     execFile(
       xclip,
-      ['-selection', 'clipboard', '-o'],
+      args,
       { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' },
       (error, stdout) => {
         if (error) {
@@ -60,14 +63,17 @@ export function readClipboard(timeoutMs = 1000) {
   })
 }
 
-/** 将 UTF-8 文本写入 X11 clipboard。 */
-export function writeClipboard(text, timeoutMs = 1500) {
+/** 将 UTF-8 文本或 HTML 写入 X11 clipboard。 */
+export function writeClipboard(text, timeoutMs = 1500, { format = 'text' } = {}) {
   const xclip = resolveXclip()
+  const args = format === 'html'
+    ? ['-selection', 'clipboard', '-t', 'text/html', '-i']
+    : ['-selection', 'clipboard', '-i']
   return new Promise((resolve, reject) => {
     let settled = false
     // xclip -i forks a background daemon to serve SelectionRequest; both stdout
     // and stderr MUST be 'ignore' so the daemon never inherits open parent pipes.
-    const child = spawn(xclip, ['-selection', 'clipboard', '-i'], {
+    const child = spawn(xclip, args, {
       stdio: ['pipe', 'ignore', 'ignore'],
       env: process.env,
     })
@@ -113,12 +119,14 @@ export function writeClipboard(text, timeoutMs = 1500) {
  */
 export async function pasteViaClipboard(wid, text, x11Backend, options = {}) {
   const payload = String(text)
+  const format = options.format ?? 'text'
+  const readTimeoutMs = options.readTimeoutMs ?? 1000
   const maxBytes = options.maxBytes ?? 32 * 1024 * 1024
   if (Buffer.byteLength(payload, 'utf8') > maxBytes) {
     throw new ClipboardError('CLIPBOARD_LIMIT', `Paste text exceeds maxClipboardBytes (${maxBytes})`)
   }
-  const previous = await readClipboard(options.readTimeoutMs ?? 1000)
-  await writeClipboard(payload)
+  const previous = await readClipboard(readTimeoutMs)
+  await writeClipboard(payload, 1500, { format })
   try {
     await x11Backend.ensureOnTop(wid)
     await x11Backend.pressKey('ctrl+v', wid)
@@ -126,7 +134,11 @@ export async function pasteViaClipboard(wid, text, x11Backend, options = {}) {
     await sleep(options.settleMs ?? 140)
   } finally {
     if (previous !== null) {
-      await writeClipboard(previous).catch(() => {})
+      // 防覆盖竞争保护：仅当期间剪贴板仍为我们写入的 payload 时才恢复 previous
+      const current = await readClipboard(readTimeoutMs, { format })
+      if (current === payload) {
+        await writeClipboard(previous).catch(() => {})
+      }
     }
   }
 }

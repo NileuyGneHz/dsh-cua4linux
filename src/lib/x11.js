@@ -95,6 +95,7 @@ const MOD_ALIASES = {
 }
 
 let state = null
+const heldKeycodes = new Set()
 
 /** 校验当前环境是否具备可用的 X11 会话。 */
 export function assertX11Environment() {
@@ -165,6 +166,7 @@ export async function connect() {
     netWmStateHidden: await call(X, 'InternAtom', false, '_NET_WM_STATE_HIDDEN'),
     netCurrentDesktop: await call(X, 'InternAtom', false, '_NET_CURRENT_DESKTOP'),
     netWmDesktop: await call(X, 'InternAtom', false, '_NET_WM_DESKTOP'),
+    netWmIcon: await call(X, 'InternAtom', false, '_NET_WM_ICON'),
   }
 
   state = {
@@ -182,8 +184,33 @@ export async function connect() {
   return state
 }
 
+/** 释放所有通过 sendKeyEvent(..., 'down') 按下但尚未抬起的键码。 */
+export async function releaseAllHeldKeys() {
+  const codes = [...heldKeycodes]
+  heldKeycodes.clear()
+  if (!state || codes.length === 0) return codes.length
+  const { xtest, X, root } = state
+  for (const code of codes.reverse()) {
+    try {
+      xtest.FakeInput(3, code, 0, root, 0, 0) // 3 = KeyRelease
+    } catch { /* ignore during teardown */ }
+  }
+  try { X.Flush?.() } catch { /* ignore */ }
+  return codes.length
+}
+
 export function close() {
   if (state) {
+    // 同步发出剩余 KeyRelease 防止修饰键卡死
+    if (heldKeycodes.size > 0) {
+      const codes = [...heldKeycodes].reverse()
+      heldKeycodes.clear()
+      const { xtest, X, root } = state
+      for (const code of codes) {
+        try { xtest.FakeInput(3, code, 0, root, 0, 0) } catch { /* ignore */ }
+      }
+      try { X.Flush?.() } catch { /* ignore */ }
+    }
     try { state.X.terminate?.() } catch { /* ignore */ }
     state = null
   }
@@ -513,6 +540,43 @@ export async function drag(
   })
 }
 
+/**
+ * 将 scrollLines 的 (deltaLinesX, deltaLinesY) 映射为 X11 滚轮按钮序列。
+ * 严格遵循 @deepseek-ai/dsh-cua guidance.js:39：
+ *   deltaLinesY > 0 -> 向上滚 (button 4)
+ *   deltaLinesY < 0 -> 向下滚 (button 5)
+ *   deltaLinesX > 0 -> 向左滚 (button 6)
+ *   deltaLinesX < 0 -> 向右滚 (button 7)
+ */
+export function scrollButtonsForDelta(deltaLinesX = 0, deltaLinesY = 0) {
+  const buttons = []
+  const dy = Math.round(deltaLinesY)
+  const dx = Math.round(deltaLinesX)
+  if (dy !== 0) {
+    const btn = dy > 0 ? 4 : 5
+    for (let i = 0; i < Math.abs(dy); i++) buttons.push(btn)
+  }
+  if (dx !== 0) {
+    const btn = dx > 0 ? 6 : 7
+    for (let i = 0; i < Math.abs(dx); i++) buttons.push(btn)
+  }
+  return buttons
+}
+
+/**
+ * 滚轮（官方 deltaLines 约定）：positive deltaLinesY/deltaLinesX reveal content above/left.
+ */
+export async function scrollLines(wid, x, y, deltaLinesX = 0, deltaLinesY = 0) {
+  const buttons = scrollButtonsForDelta(deltaLinesX, deltaLinesY)
+  if (buttons.length === 0) return
+  const p = await movePointer(wid, x, y)
+  for (const btn of buttons) {
+    await requirePointerTarget(wid, p)
+    await fakeInput(4, btn, p.x, p.y)
+    await fakeInput(5, btn, p.x, p.y)
+  }
+}
+
 /** 滚轮：vertical -> 4(up)/5(down)，horizontal -> 6(left)/7(right)。dir > 0 向下/向右。 */
 export async function scroll(wid, x, y, { notches = 3, axis = 'v', dir = 1 } = {}) {
   const count = Math.abs(Math.round(notches))
@@ -541,7 +605,7 @@ export async function pressKey(combo, wid) {
   await withModifiers(mods, () => tapKeysymNoMods(keysym))
 }
 
-/** 发送单次 KeyPress ("down") 或 KeyRelease ("up") 事件。 */
+/** 发送单次 KeyPress ("down") 或 KeyRelease ("up") 事件，并维护按住键集合。 */
 export async function sendKeyEvent(key, direction, wid) {
   const map = await ensureKeymap()
   const canonicalMod = MOD_ALIASES[String(key).toLowerCase()]
@@ -553,6 +617,11 @@ export async function sendKeyEvent(key, direction, wid) {
   if (wid !== undefined) await requireFocus(wid)
   const eventType = direction === 'down' ? 2 : 3
   await fakeInput(eventType, hit.keycode)
+  if (direction === 'down') {
+    heldKeycodes.add(hit.keycode)
+  } else {
+    heldKeycodes.delete(hit.keycode)
+  }
 }
 
 /** 只按主键（Shift 由 keymap 自动处理）。 */
@@ -572,11 +641,14 @@ async function tapKeysymNoMods(ks) {
   }
 }
 
-/** 逐字输入可见 ASCII（非 ASCII 会明确报错，不静默丢字）。 */
+/** 逐字输入可见 ASCII，并支持 \r\n / \n -> Return、\t -> Tab（非 ASCII 会明确报错，不静默丢字）。 */
 export async function typeAscii(text, wid) {
-  for (const ch of String(text)) {
+  const normalized = String(text).replace(/\r\n/g, '\n')
+  for (const ch of normalized) {
     if (wid !== undefined) await requireFocus(wid)
-    if (ch === ' ') await tapKeysymNoMods(0x20)
+    if (ch === '\n' || ch === '\r') await tapKeysymNoMods(KEYSYMS.Return)
+    else if (ch === '\t') await tapKeysymNoMods(KEYSYMS.Tab)
+    else if (ch === ' ') await tapKeysymNoMods(0x20)
     else await tapKeysymNoMods(keysymOf(ch))
   }
 }
@@ -660,5 +732,50 @@ export async function windowSize(wid) {
     return { width: g.width, height: g.height }
   } catch {
     throw new X11Error('WINDOW_GONE', `Window ${wid} no longer exists; list windows again.`)
+  }
+}
+
+/**
+ * 读取 _NET_WM_ICON 属性，选择最接近 48x48 的图标并转换为 RGBA Buffer。
+ * @returns {Promise<{ width: number, height: number, rgba: Buffer } | null>}
+ */
+export async function getWindowIconRGBA(wid) {
+  const { atoms } = await connect()
+  try {
+    const data = await getPropData(wid, atoms.netWmIcon, 262144)
+    if (!data || data.length < 12) return null
+
+    const target = 48
+    let best = null
+    let bestScore = Infinity
+    let offset = 0
+    while (offset + 8 <= data.length) {
+      const width = data.readUInt32LE(offset)
+      const height = data.readUInt32LE(offset + 4)
+      offset += 8
+      const pixelCount = width * height
+      const byteLen = pixelCount * 4
+      if (width === 0 || height === 0 || offset + byteLen > data.length) break
+      const score = Math.abs(width - target) + Math.abs(height - target)
+      if (score < bestScore) {
+        bestScore = score
+        best = { width, height, start: offset, pixelCount }
+      }
+      offset += byteLen
+    }
+    if (!best) return null
+
+    const rgba = Buffer.alloc(best.pixelCount * 4)
+    for (let i = 0; i < best.pixelCount; i++) {
+      const argb = data.readUInt32LE(best.start + i * 4)
+      const o = i * 4
+      rgba[o] = (argb >>> 16) & 0xff     // R
+      rgba[o + 1] = (argb >>> 8) & 0xff  // G
+      rgba[o + 2] = argb & 0xff          // B
+      rgba[o + 3] = (argb >>> 24) & 0xff // A
+    }
+    return { width: best.width, height: best.height, rgba }
+  } catch {
+    return null
   }
 }
