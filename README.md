@@ -1,3 +1,5 @@
+![dsh-cua4linux](./docs/banner.jpg)
+
 # `dsh-cua-linux` (`dsh-cua4linux`)
 
 DeepSeek Harness（DSH `0.2.2-rc.5+`）的 **Linux X11 Computer Use** 原生 Provider 插件（`v0.2.0`）。
